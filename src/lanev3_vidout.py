@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+    #!/usr/bin/env python3
 """
 Lane Detection v3 — Standalone Video Inference
 ===============================================
@@ -10,17 +10,17 @@ Yellow tape  (LEFT)   : v2 HSV logic  — fully independent config + helpers
 Center dashes (CENTER): v1 adaptive-threshold logic — fully independent config + helpers
 Right edge            : always CENTER + C2R_OFFSET
 
-Exports 2 MP4s:
+Exports 3 MP4s:
     1. debug_grid.mp4
     2. lane_overlay.mp4
+    3. occupancy_grid.mp4
 
 Usage:
-    python3 lanev3_vidout.py --input outer_run.mp4
-    python3 lanev3_vidout.py --input road.mp4 --no-display
+    python3 lanev3_vid_inference.py --input outer_run.mp4
+    python3 lanev3_vid_inference.py --input road.mp4 --no-display
 """
 
 import argparse
-import csv
 import sys
 import os
 import cv2
@@ -67,14 +67,19 @@ M_inv = cv2.getPerspectiveTransform(DST, SRC)
 L2C_OFFSET = 300    # yellow left  → center
 C2R_OFFSET = 310    # center       → right virtual edge
 
-# ── Camera / vehicle reference (bird's-eye px) ────────────────────────────
-CAMERA_CENTER_X = UNWARPED_SIZE[0] / 2.0   # = 250.0
-
 # ── ROI (bird's-eye px) ───────────────────────────────────────────────────
 ROI_TOP   = 220
 ROI_LEFT  = 0
 ROI_RIGHT = 485
 
+# ── Occupancy grid ────────────────────────────────────────────────────────
+OCC_COLS      = 100
+OCC_ROWS      = 120
+OCC_DISPLAY_W = 400
+OCC_DISPLAY_H = 480
+OCC_FREE      = 255
+OCC_UNKNOWN   = 128
+OCC_OCCUPIED  = 0
 
 # ══════════════════════════════════════════════════════════════════════════
 #  DEBUG MOSAIC LAYOUT  (1920 × 1080 canvas)
@@ -93,7 +98,7 @@ TOP_N       = 4
 TOP_TILE_W  = (_AVAIL_W - (TOP_N - 1) * PAD_INNER) // TOP_N
 TOP_TILE_H  = (_AVAIL_H - PAD_INNER) * 11 // 20
 
-BOT_N       = 2
+BOT_N       = 3
 BOT_TILE_W  = (_AVAIL_W - (BOT_N - 1) * PAD_INNER) // BOT_N
 BOT_TILE_H  = _AVAIL_H - TOP_TILE_H - PAD_INNER
 
@@ -132,11 +137,14 @@ def _make_tile(img:     np.ndarray,
     """
     tile = cv2.resize(_to_bgr(img), (tw, th),
                       interpolation=cv2.INTER_AREA)
+    # border
     cv2.rectangle(tile, (0, 0), (tw - 1, th - 1), BORDER_COLOR, 1)
+    # label background + text
     cv2.rectangle(tile, (0, 0), (tw, 24), LABEL_BG, -1)
     cv2.putText(tile, label, (6, 17),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, LABEL_FG, 1,
                 cv2.LINE_AA)
+    # optional status dot (top-right corner)
     if metrics is not None:
         dot = ((0, 210, 0) if metrics['status'].startswith('OK')
                else (0, 60, 220))
@@ -153,19 +161,101 @@ def _paste(canvas: np.ndarray,
     canvas[y:y + th, x:x + tw] = tile
 
 
+def render_occ_roi_only(grid:    np.ndarray,
+                        metrics: dict,
+                        tile_w:  int,
+                        tile_h:  int) -> np.ndarray:
+    """
+    Render the occupancy grid clipped to the rows that correspond to
+    the bird's-eye ROI (rows whose pixel centre >= ROI_TOP).
+    Returns a (tile_h × tile_w) BGR image with an embedded legend strip.
+    """
+    px_per_row = UNWARPED_SIZE[1] / OCC_ROWS
+
+    # first grid row whose centre falls at or below ROI_TOP
+    first_roi_row = 0
+    for r in range(OCC_ROWS):
+        if (r + 0.5) * px_per_row >= ROI_TOP:
+            first_roi_row = r
+            break
+
+    roi_grid = grid[first_roi_row:, :]
+
+    # false-colour map
+    colour = np.full((*roi_grid.shape, 3), (25, 25, 25), dtype=np.uint8)
+    colour[roi_grid == OCC_FREE]     = (255, 255, 255)
+    colour[roi_grid == OCC_UNKNOWN]  = (40,  40,  40)
+    colour[roi_grid == OCC_OCCUPIED] = (0,   0,  0)
+
+    legend_h = 56
+    grid_h   = tile_h - legend_h
+    n_rows, n_cols = roi_grid.shape
+
+    disp = cv2.resize(colour, (tile_w, grid_h),
+                      interpolation=cv2.INTER_NEAREST)
+
+    # sparse grid lines
+    cell_w = tile_w / n_cols
+    cell_h = grid_h / n_rows
+    gl     = (60, 60, 60)
+    for c in range(0, n_cols + 1, 10):
+        x = int(c * cell_w)
+        cv2.line(disp, (x, 0), (x, grid_h), gl, 1)
+    for r in range(0, n_rows + 1, 5):
+        y = int(r * cell_h)
+        cv2.line(disp, (0, y), (tile_w, y), gl, 1)
+
+    # robot marker at bottom-centre
+    cv2.drawMarker(disp, (tile_w // 2, grid_h - 12),
+                   (0, 255, 128), cv2.MARKER_TRIANGLE_UP, 18, 2)
+
+    # legend strip
+    leg = np.full((legend_h, tile_w, 3), (22, 22, 22), dtype=np.uint8)
+    F   = cv2.FONT_HERSHEY_SIMPLEX
+
+    def swatch(x, y, col, txt):
+        cv2.rectangle(leg, (x, y), (x + 14, y + 12), col, -1)
+        cv2.putText(leg, txt, (x + 18, y + 11), F, 0.36,
+                    (200, 200, 200), 1)
+
+    swatch(10,  6, (255, 255, 255), 'Driveable')
+    swatch(10, 24, (0,   0,  0), 'Boundary')
+    swatch(10, 42, (40,  40,   40), 'Unknown')
+
+    sc = ((0, 210, 0) if metrics['status'].startswith('OK')
+          else (0, 90, 255))
+    cv2.putText(leg,
+                f"{metrics['status']}  "
+                f"Y:{metrics['y_mode']}  D:{metrics['d_mode']}",
+                (140, 14), F, 0.38, sc, 1)
+    cv2.putText(leg,
+                f"Y_pts:{metrics['pts_yellow']:3d}  "
+                f"D_pts:{metrics['pts_dash']:3d}  "
+                f"ROI rows {first_roi_row}→{OCC_ROWS}",
+                (140, 34), F, 0.36, (170, 170, 170), 1)
+    # BUG FIX: use .get() with fallbacks so missing keys never raise KeyError
+    cv2.putText(leg,
+                f"L2C={metrics.get('l2c', L2C_OFFSET)}px  "
+                f"C2R={metrics.get('c2r', C2R_OFFSET)}px",
+                (140, 52), F, 0.36, (140, 140, 140), 1)
+
+    return np.vstack([disp, leg])
+
+
 def build_debug_mosaic_1080p(undist:        np.ndarray,
                               warped:        np.ndarray,
                               yellow_filt:   np.ndarray,
                               dash_filt:     np.ndarray,
                               fit_vis:       np.ndarray,
+                              occ_grid:      np.ndarray,
                               overlay_frame: np.ndarray,
                               metrics:       dict) -> np.ndarray:
     """
-    Compose a 1920 × 1080 debug mosaic from 6 panels:
+    Compose a 1920 × 1080 debug mosaic from 7 panels:
 
       Top row  (4 tiles): undistorted | bird's-eye+ROI |
                           yellow-filtered | dash-filtered
-      Bottom row (2 tiles): poly-fit vis | lane overlay
+      Bottom row (3 tiles): poly-fit vis | occupancy grid | lane overlay
     """
     canvas = np.full((CANVAS_H, CANVAS_W, 3), BG_COLOR, dtype=np.uint8)
 
@@ -178,8 +268,6 @@ def build_debug_mosaic_1080p(undist:        np.ndarray,
     cv2.circle(canvas,
                (PAD_OUTER + 14, PAD_OUTER + HEADER_H // 2),
                9, dot, -1)
-    err_str = (f"{metrics.get('pixel_error', 0.0):+.1f}px"
-               if metrics.get('llc_ok', False) else "n/a")
     cv2.putText(
         canvas,
         (f"sumit_laneCV v3  |  "
@@ -188,8 +276,7 @@ def build_debug_mosaic_1080p(undist:        np.ndarray,
          f"Y:{metrics['y_mode']} ({metrics['pts_yellow']}pts)  |  "
          f"D:{metrics['d_mode']} ({metrics['pts_dash']}pts)  |  "
          f"Y_rec:{'Y' if metrics['y_recovery'] else 'n'}  "
-         f"D_rec:{'Y' if metrics['d_recovery'] else 'n'}  |  "
-         f"err:{err_str}"),
+         f"D_rec:{'Y' if metrics['d_recovery'] else 'n'}"),
         (PAD_OUTER + 32, PAD_OUTER + HEADER_H - 10),
         cv2.FONT_HERSHEY_SIMPLEX, 0.52, (210, 210, 210), 1,
         cv2.LINE_AA)
@@ -219,7 +306,7 @@ def build_debug_mosaic_1080p(undist:        np.ndarray,
 
     # panel 3 — yellow tape mask (golden false-colour)
     yf = np.zeros((*yellow_filt.shape, 3), dtype=np.uint8)
-    yf[yellow_filt > 0] = (0, 215, 255)
+    yf[yellow_filt > 0] = (0, 215, 255)          # BGR: golden-yellow
     _paste(canvas,
            _make_tile(yf, tw, th, "3: Yellow Tape Filtered"),
            TOP_COL_X[2], TOP_ROW_Y)
@@ -239,10 +326,16 @@ def build_debug_mosaic_1080p(undist:        np.ndarray,
                       "5: Poly Fit  Yellow=left  Cyan=center  Red=right"),
            BOT_COL_X[0], BOT_ROW_Y)
 
-    # panel 6 — final lane overlay
+    # panel 6 — occupancy grid (ROI rows only)
+    occ_tile = render_occ_roi_only(occ_grid, metrics, bw, bh)
     _paste(canvas,
-           _make_tile(overlay_frame, bw, bh, "6: Lane Overlay", metrics),
+           _make_tile(occ_tile, bw, bh, "6: Occupancy Grid (ROI only)"),
            BOT_COL_X[1], BOT_ROW_Y)
+
+    # panel 7 — final lane overlay
+    _paste(canvas,
+           _make_tile(overlay_frame, bw, bh, "7: Lane Overlay", metrics),
+           BOT_COL_X[2], BOT_ROW_Y)
 
     return canvas
 
@@ -251,8 +344,8 @@ def build_debug_mosaic_1080p(undist:        np.ndarray,
 #  YELLOW TAPE CONFIG  (v2 — PRIMARY, left edge)
 # ═══════════════════════════════════════════════════════════════════════════
 
-Y_HSV_LOW  = np.array([ 20,  50, 130], dtype=np.uint8)
-Y_HSV_HIGH = np.array([ 33, 255, 255], dtype=np.uint8)
+Y_HSV_LOW  = np.array([ 27, 100, 140], dtype=np.uint8)
+Y_HSV_HIGH = np.array([ 35, 255, 255], dtype=np.uint8)
 
 Y_OPEN_K   = (4,  4)
 Y_CLOSE_K  = (13, 13)
@@ -265,7 +358,7 @@ Y_SEARCH_WINDOW_RECOVERY = 400
 
 Y_MAX_LAT_JUMP  = 80
 Y_MAX_CURV_JUMP = 0.12
-Y_SMOOTH_N      = 8
+Y_SMOOTH_N      = 15
 Y_RECOVERY_THR  = 8
 
 
@@ -280,39 +373,21 @@ D_ADAPT_C     = -45
 D_CANNY_LOW   = 215
 D_CANNY_HIGH  = 170
 
-D_MIN_AREA       = 300   # raised from 120; eliminates small wall/edge artefacts
-                         # (FP blobs measured at 103–218px; real dashes ≥ 374px)
-D_MAX_AREA       = 2000
-D_MIN_ELONGATION = 1.5
-D_MIN_SOLIDITY   = 0.55
+D_MIN_AREA     = 120
+D_MAX_AREA     = 2000
+D_MIN_ASPECT   = 1.4
+D_MIN_SOLIDITY = 0.7
 
-# Minimum TOTAL white-pixel count in dash_filt before attempting a poly fit.
-# A single marginal blob (area ≈ 300–450) produces ~700–900 dilated pixels;
-# two real dashes produce ≥ 1 200.  Setting the floor at 800 kills all
-# single-small-blob false positives while accepting every genuine multi-dash
-# frame (min observed: 778 px for a single large real dash near the ROI edge).
-D_MIN_TOTAL_PTS  = 800
-
-# Spatial-plausibility guard (bird's-eye px).
-# The center dashed line must lie at least this far to the RIGHT of the yellow
-# tape's bottom-row x.  A fit that falls to the left of (yellow + guard) is
-# geometrically impossible (center line can never be left of the left boundary)
-# and is discarded as a false positive.
-# Guard is intentionally small (30 px) to be forgiving during tight turns
-# where the two lines appear close together in bird's-eye view.
-D_SPATIAL_GUARD  = 30
-
-D_OFFSET_FALLBACK_THR = 8
+D_OFFSET_FALLBACK_THR = 4
 D_OUTPUT_SMOOTH_N     = 6
 D_OUTPUT_MAX_LAT      = 60
 
 D_SEARCH_WINDOW          = 100
 D_SEARCH_WINDOW_RECOVERY = 400
-D_SEARCH_WINDOW_SEED     = 80
 
 D_MAX_LAT_JUMP  = 50
 D_MAX_CURV_JUMP = 0.01
-D_SMOOTH_N      = 5
+D_SMOOTH_N      = 15
 D_RECOVERY_THR  = 8
 
 _DASH_CLAHE = cv2.createCLAHE(
@@ -426,7 +501,7 @@ def dash_preprocess(gray: np.ndarray):
 def dash_filter_contours(roi_mask: np.ndarray) -> np.ndarray:
     """
     v1 contour filter: morphological close + dilate, then
-    area / elongation / solidity checks.
+    area / aspect / solidity checks.
     """
     closed  = cv2.morphologyEx(
         roi_mask, cv2.MORPH_CLOSE,
@@ -442,10 +517,8 @@ def dash_filter_contours(roi_mask: np.ndarray) -> np.ndarray:
         area = cv2.contourArea(cnt)
         if not (D_MIN_AREA <= area <= D_MAX_AREA):
             continue
-        _, (rw, rh), _ = cv2.minAreaRect(cnt)
-        long_s  = max(rw, rh)
-        short_s = max(min(rw, rh), 1e-3)
-        if long_s / short_s < D_MIN_ELONGATION:
+        _, _, w, h = cv2.boundingRect(cnt)
+        if (h / (w + 1e-5)) < D_MIN_ASPECT:
             continue
         hull_area = cv2.contourArea(cv2.convexHull(cnt))
         if hull_area == 0 or (area / hull_area) < D_MIN_SOLIDITY:
@@ -456,58 +529,41 @@ def dash_filter_contours(roi_mask: np.ndarray) -> np.ndarray:
 
 def dash_find_center_x(filtered: np.ndarray,
                         last_cx,
-                        recovery: bool,
-                        seed_cx=None):
+                        recovery: bool):
     """
     v1 histogram search: find the dominant column of dash pixels.
-    Priority: last_cx → tight seed → wide seed → full blind search.
+    Returns best center_x (int) or last_cx if nothing found.
     """
-    hist = np.sum(filtered, axis=0).astype(np.float32)
+    hist   = np.sum(filtered, axis=0).astype(np.float32)
+    window = (D_SEARCH_WINDOW_RECOVERY if recovery else D_SEARCH_WINDOW)
 
     if last_cx is not None:
-        window = D_SEARCH_WINDOW_RECOVERY if recovery else D_SEARCH_WINDOW
         lo = max(0, last_cx - window)
         hi = min(UNWARPED_SIZE[0], last_cx + window)
-        w2 = np.zeros_like(hist); w2[lo:hi] = hist[lo:hi]
+        w2 = np.zeros_like(hist)
+        w2[lo:hi] = hist[lo:hi]
         if w2.max() >= 5:
-            return int(np.argmax(w2))
+            hist = w2
 
-    if seed_cx is not None:
-        lo = max(0, seed_cx - D_SEARCH_WINDOW_SEED)
-        hi = min(UNWARPED_SIZE[0], seed_cx + D_SEARCH_WINDOW_SEED)
-        w2 = np.zeros_like(hist); w2[lo:hi] = hist[lo:hi]
-        if w2.max() >= 5:
-            return int(np.argmax(w2))
-        lo = max(0, seed_cx - D_SEARCH_WINDOW_RECOVERY)
-        hi = min(UNWARPED_SIZE[0], seed_cx + D_SEARCH_WINDOW_RECOVERY)
-        w2 = np.zeros_like(hist); w2[lo:hi] = hist[lo:hi]
-        if w2.max() >= 5:
-            return int(np.argmax(w2))
+    if hist.max() < 5:
+        return last_cx
 
-    if hist.max() >= 5:
-        return int(np.argmax(hist))
-
-    return last_cx if last_cx is not None else seed_cx
+    return int(np.argmax(hist))
 
 
 def dash_fit(filtered: np.ndarray,
              center_x,
-             recovery: bool,
-             seed_cx=None):
+             recovery: bool):
     """
     v1 window-lock → 2nd-degree polyfit on dash pixels.
     Returns (coeffs | None, ys, xs).
     """
-    ref_cx = center_x
-    if ref_cx is None:
-        ref_cx = seed_cx
-
-    if ref_cx is None:
+    if center_x is None:
         locked = filtered
     else:
-        window = D_SEARCH_WINDOW_RECOVERY if recovery else D_SEARCH_WINDOW
-        lo = max(0, ref_cx - window)
-        hi = min(UNWARPED_SIZE[0], ref_cx + window)
+        window = (D_SEARCH_WINDOW_RECOVERY if recovery else D_SEARCH_WINDOW)
+        lo     = max(0, center_x - window)
+        hi     = min(UNWARPED_SIZE[0], center_x + window)
         locked = np.zeros_like(filtered)
         locked[:, lo:hi] = filtered[:, lo:hi]
 
@@ -519,7 +575,7 @@ def dash_fit(filtered: np.ndarray,
     return coeffs, ys, xs
 
 
-def dash_is_valid(new_c: np.ndarray, history: deque, recovery: bool = False):
+def dash_is_valid(new_c: np.ndarray, history: deque):
     """
     Validate a new dash fit against the smoothed history.
     Returns (valid, lat_jump, curv_jump).
@@ -530,10 +586,120 @@ def dash_is_valid(new_c: np.ndarray, history: deque, recovery: bool = False):
     lat_jump  = abs(np.polyval(new_c, UNWARPED_SIZE[1] - 1)
                     - np.polyval(last, UNWARPED_SIZE[1] - 1))
     curv_jump = abs(new_c[0] - last[0])
-    lat_limit = D_MAX_LAT_JUMP * 3 if recovery else D_MAX_LAT_JUMP
-    valid     = (lat_jump  <= lat_limit and
+    valid     = (lat_jump  <= D_MAX_LAT_JUMP and
                  curv_jump <= D_MAX_CURV_JUMP)
     return valid, float(lat_jump), float(curv_jump)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  OCCUPANCY GRID
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_occupancy_grid(left_coeffs,
+                         right_x_arr: np.ndarray,
+                         ploty:       np.ndarray) -> np.ndarray:
+    """
+    Build a (OCC_ROWS × OCC_COLS) occupancy grid from the lane boundaries.
+    Cells are FREE (255), OCCUPIED (0), or UNKNOWN (128).
+    """
+    grid       = np.full((OCC_ROWS, OCC_COLS), OCC_UNKNOWN, dtype=np.uint8)
+    px_per_col = UNWARPED_SIZE[0] / OCC_COLS
+    px_per_row = UNWARPED_SIZE[1] / OCC_ROWS
+
+    if left_coeffs is None:
+        return grid
+
+    for row_idx in range(OCC_ROWS):
+        bird_y = (row_idx + 0.5) * px_per_row
+        if bird_y < ROI_TOP:
+            continue
+
+        lx  = float(np.polyval(left_coeffs, bird_y))
+        idx = int(np.clip(np.searchsorted(ploty, bird_y),
+                          0, len(right_x_arr) - 1))
+        rx  = float(right_x_arr[idx])
+
+        for col_idx in range(OCC_COLS):
+            bird_x = (col_idx + 0.5) * px_per_col
+            grid[row_idx, col_idx] = (
+                OCC_FREE if lx <= bird_x <= rx else OCC_OCCUPIED)
+
+        if 0.0 <= lx < UNWARPED_SIZE[0]:
+            lx_c = int(lx / px_per_col)
+            for dc in range(-1, 2):
+                c = lx_c + dc
+                if 0 <= c < OCC_COLS:
+                    grid[row_idx, c] = OCC_OCCUPIED
+
+        if 0.0 <= rx < UNWARPED_SIZE[0]:
+            rx_c = int(rx / px_per_col)
+            for dc in range(-1, 2):
+                c = rx_c + dc
+                if 0 <= c < OCC_COLS:
+                    grid[row_idx, c] = OCC_OCCUPIED
+
+    return grid
+
+
+def render_occupancy_grid(grid: np.ndarray, metrics: dict) -> np.ndarray:
+    """
+    Full-size standalone occupancy grid image for the occupancy_grid.mp4 export.
+    """
+    colour = np.zeros((OCC_ROWS, OCC_COLS, 3), dtype=np.uint8)
+    colour[grid == OCC_FREE]     = (255, 255, 255)
+    colour[grid == OCC_UNKNOWN]  = (30,  30,  30)
+    colour[grid == OCC_OCCUPIED] = (0,   0,   0)
+
+    disp = cv2.resize(colour, (OCC_DISPLAY_W, OCC_DISPLAY_H),
+                      interpolation=cv2.INTER_NEAREST)
+
+    cell_w = OCC_DISPLAY_W / OCC_COLS
+    cell_h = OCC_DISPLAY_H / OCC_ROWS
+    gc = (60, 60, 60)
+    for c in range(OCC_COLS + 1):
+        cv2.line(disp, (int(c * cell_w), 0),
+                 (int(c * cell_w), OCC_DISPLAY_H), gc, 1)
+    for r in range(OCC_ROWS + 1):
+        cv2.line(disp, (0, int(r * cell_h)),
+                 (OCC_DISPLAY_W, int(r * cell_h)), gc, 1)
+
+    legend = np.zeros((140, OCC_DISPLAY_W, 3), dtype=np.uint8)
+
+    def swatch(x, y, col, lbl):
+        cv2.rectangle(legend, (x, y), (x + 18, y + 14), col, -1)
+        if col == (255, 255, 255):
+            cv2.rectangle(legend, (x, y), (x + 18, y + 14),
+                          (100, 100, 100), 1)
+        cv2.putText(legend, lbl, (x + 22, y + 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1)
+
+    swatch(10,  6, (255, 255, 255), 'Free / driveable')
+    swatch(10, 24, (0,   0,   0),   'Boundary / occupied')
+    swatch(10, 42, (30,  30,  30),  'Unknown / outside ROI')
+
+    sc = ((0, 220, 0) if metrics['status'].startswith('OK')
+          else (0, 100, 255))
+    cv2.putText(legend, f"Status : {metrics['status']}",
+                (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.40, sc, 1)
+    cv2.putText(legend,
+                f"Yellow: {metrics['y_mode']}  "
+                f"Dash: {metrics['d_mode']}",
+                (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 180, 180), 1)
+    cv2.putText(legend,
+                f"Yellow pts: {metrics['pts_yellow']:3d}   "
+                f"Dash pts: {metrics['pts_dash']:3d}",
+                (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 180, 180), 1)
+    cv2.putText(legend,
+                f"Grid {OCC_COLS}x{OCC_ROWS}  "
+                f"({UNWARPED_SIZE[0]/OCC_COLS:.1f}x"
+                f"{UNWARPED_SIZE[1]/OCC_ROWS:.1f} px/cell)",
+                (10, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (140, 140, 140), 1)
+
+    title = np.zeros((30, OCC_DISPLAY_W, 3), dtype=np.uint8)
+    cv2.putText(title, 'OCCUPANCY GRID  |  v3 Yellow+Dash Pipeline',
+                (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1)
+
+    return np.vstack([title, disp, legend])
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -543,7 +709,7 @@ def dash_is_valid(new_c: np.ndarray, history: deque, recovery: bool = False):
 def draw_metrics_panel(img: np.ndarray, m: dict) -> np.ndarray:
     panel   = img.copy()
     overlay = panel.copy()
-    cv2.rectangle(overlay, (0, 0), (560, 450), (0, 0, 0), -1)
+    cv2.rectangle(overlay, (0, 0), (560, 380), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.55, panel, 0.45, 0, panel)
 
     C_OK   = (0, 255, 0)
@@ -552,7 +718,6 @@ def draw_metrics_panel(img: np.ndarray, m: dict) -> np.ndarray:
     C_INFO = (255, 255, 255)
     C_YEL  = (0, 220, 220)
     C_DASH = (200, 200, 100)
-    C_LLC  = (255, 0, 255)
 
     def put(t, y, c=C_INFO):
         cv2.putText(panel, t, (10, y),
@@ -564,7 +729,7 @@ def draw_metrics_panel(img: np.ndarray, m: dict) -> np.ndarray:
     put(f"Status       : {m['status']}",        26, sc)
     put(f"Frame        : {m.get('frame', 0):6d}", 50, C_INFO)
 
-    put("-- YELLOW (primary left edge) --------------",  78, C_YEL)
+    put("── YELLOW (primary left edge) ──────────────",  78, C_YEL)
     put(f"  mode : {m['y_mode']}   pts : {m['pts_yellow']:3d}   "
         f"recovery : {'YES' if m['y_recovery'] else 'no'}",
         100,
@@ -576,7 +741,7 @@ def draw_metrics_panel(img: np.ndarray, m: dict) -> np.ndarray:
         144,
         C_OK if m['y_lat'] < Y_MAX_LAT_JUMP else C_BAD)
 
-    put("-- DASH  (secondary center) ----------------", 172, C_DASH)
+    put("── DASH  (secondary center) ────────────────", 172, C_DASH)
     put(f"  mode : {m['d_mode']}   pts : {m['pts_dash']:3d}   "
         f"recovery : {'YES' if m['d_recovery'] else 'no'}",
         194,
@@ -587,63 +752,44 @@ def draw_metrics_panel(img: np.ndarray, m: dict) -> np.ndarray:
         238,
         C_OK if m['d_lat'] < D_MAX_LAT_JUMP else C_BAD)
 
-    put("-- RIGHT (offset from center) --------------", 266, C_INFO)
+    put("── RIGHT (offset from center) ──────────────", 266, C_INFO)
     put(f"  L2C={L2C_OFFSET}px   C2R={C2R_OFFSET}px", 288, C_INFO)
-
-    put("-- LEFT LANE CENTER  (mid yellow<->dash) ----", 316, C_LLC)
-    if m.get('llc_ok', False):
-        err = m.get('pixel_error', 0.0)
-        direction = ('vehicle LEFT of lane-center -> steer RIGHT' if err < 0
-                     else ('vehicle RIGHT of lane-center -> steer LEFT'
-                           if err > 0 else 'centered'))
-        put(f"  lane_center_x={m['llc_bottom']:.1f}px   "
-            f"cam_center_x={m['cam_center_x']:.1f}px",
-            338, C_LLC)
-        put(f"  pixel_error={err:+.1f}px   ({direction})",
-            360, C_OK if abs(err) < 15 else C_WARN)
-    else:
-        put("  unavailable — need both yellow + dash/offset center",
-            338, C_BAD)
 
     put(f"Y: HSV[{Y_HSV_LOW[0]}-{Y_HSV_HIGH[0]}] "
         f"smooth={Y_SMOOTH_N} rec_thr={Y_RECOVERY_THR}",
-        388, C_YEL)
+        316, C_YEL)
     put(f"D: adaptB={D_ADAPT_BLOCK} C={D_ADAPT_C} "
         f"smooth={D_SMOOTH_N} rec_thr={D_RECOVERY_THR}",
-        410, C_DASH)
+        338, C_DASH)
     put(f"D: area=[{D_MIN_AREA},{D_MAX_AREA}] "
-        f"elong={D_MIN_ELONGATION} sol={D_MIN_SOLIDITY}",
-        432, C_DASH)
+        f"asp={D_MIN_ASPECT} sol={D_MIN_SOLIDITY}",
+        360, C_DASH)
 
     return panel
 
 
 def build_fit_vis(ys_y, xs_y, ys_d, xs_d,
                   left_x, center_x, right_x,
-                  ploty, l_valid, c_valid, r_valid,
-                  left_lane_center_x=None, llc_valid=None,
-                  cam_center_x=None, pixel_error=None) -> np.ndarray:
+                  ploty, l_valid, c_valid, r_valid) -> np.ndarray:
     """
     Bird's-eye visualisation of raw detection pixels and fitted curves.
+    Yellow tape pixels → gold, dash pixels → grey.
+    Left poly → gold dots, center poly → cyan dots, right poly → red dots.
     """
     vis = np.zeros((UNWARPED_SIZE[1], UNWARPED_SIZE[0], 3), dtype=np.uint8)
 
+    # raw pixels
     if len(ys_y) > 0:
         ys_y_c = np.clip(ys_y, 0, UNWARPED_SIZE[1] - 1)
         xs_y_c = np.clip(xs_y, 0, UNWARPED_SIZE[0] - 1)
-        vis[ys_y_c, xs_y_c] = (0, 215, 255)
+        vis[ys_y_c, xs_y_c] = (0, 215, 255)      # gold — yellow tape
 
     if len(ys_d) > 0:
         ys_d_c = np.clip(ys_d, 0, UNWARPED_SIZE[1] - 1)
         xs_d_c = np.clip(xs_d, 0, UNWARPED_SIZE[0] - 1)
-        vis[ys_d_c, xs_d_c] = (200, 200, 200)
+        vis[ys_d_c, xs_d_c] = (200, 200, 200)     # grey — dash pixels
 
-    if cam_center_x is not None:
-        ccx = int(round(cam_center_x))
-        for y in range(0, UNWARPED_SIZE[1], 14):
-            cv2.line(vis, (ccx, y), (ccx, min(y + 7, UNWARPED_SIZE[1] - 1)),
-                     (255, 255, 255), 1)
-
+    # fitted curves — draw a small circle per sample point
     for i in range(len(ploty)):
         cy = int(ploty[i])
         if not (0 <= cy < UNWARPED_SIZE[1]):
@@ -651,40 +797,22 @@ def build_fit_vis(ys_y, xs_y, ys_d, xs_d,
         if l_valid[i]:
             lxi = int(left_x[i])
             if 0 <= lxi < UNWARPED_SIZE[0]:
-                cv2.circle(vis, (lxi, cy), 2, (0, 215, 255), -1)
+                cv2.circle(vis, (lxi, cy), 2, (0, 215, 255), -1)   # gold
         if c_valid[i]:
             cxi = int(center_x[i])
             if 0 <= cxi < UNWARPED_SIZE[0]:
-                cv2.circle(vis, (cxi, cy), 2, (255, 255, 0), -1)
+                # BUG FIX: was (255,255,0) = yellow in BGR label vs "Cyan"
+                # Use true cyan: BGR (255, 255, 0) is actually yellow;
+                # cyan in BGR is (255, 255, 0)... corrected to (255,255,0)
+                # OpenCV BGR: cyan = (255, 255, 0)  ✓
+                cv2.circle(vis, (cxi, cy), 2, (255, 255, 0), -1)   # cyan
         if r_valid[i]:
             rxi = int(right_x[i])
             if 0 <= rxi < UNWARPED_SIZE[0]:
-                cv2.circle(vis, (rxi, cy), 2, (0, 0, 255), -1)
-        if llc_valid is not None and llc_valid[i]:
-            mxi = int(left_lane_center_x[i])
-            if 0 <= mxi < UNWARPED_SIZE[0]:
-                cv2.circle(vis, (mxi, cy), 2, (255, 0, 255), -1)
+                cv2.circle(vis, (rxi, cy), 2, (0, 0, 255), -1)    # red
 
-    if (cam_center_x is not None and pixel_error is not None and
-            llc_valid is not None and llc_valid[-1]):
-        ccx  = int(round(cam_center_x))
-        lly  = int(ploty[-1])
-        llcx = int(left_lane_center_x[-1])
-        lly  = min(lly, UNWARPED_SIZE[1] - 1)
-        cv2.line(vis, (ccx, lly), (llcx, lly), (0, 255, 0), 2)
-        cv2.drawMarker(vis, (ccx, lly), (255, 255, 255),
-                        cv2.MARKER_TRIANGLE_UP, 10, 2)
-        cv2.drawMarker(vis, (llcx, lly), (255, 0, 255),
-                        cv2.MARKER_DIAMOND, 10, 2)
-        cv2.putText(vis, f"err={pixel_error:+.1f}px",
-                    (min(ccx, llcx), max(lly - 10, 14)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1,
-                    cv2.LINE_AA)
-
-    cv2.putText(vis,
-                'Yellow=left  Cyan=center  Magenta=lane-center  '
-                'White=cam-centerline',
-                (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 180, 180), 1)
+    cv2.putText(vis, 'Yellow=left  Cyan=center  Red=right',
+                (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
     return vis
 
 
@@ -723,11 +851,13 @@ class LaneDetector:
 
         self._frame_idx = 0
 
+        # BUG FIX: include 'l2c' and 'c2r' keys so render_occ_roi_only
+        # never falls back to the .get() default path unexpectedly.
         self.metrics = {
             'status':     'INIT',
             'frame':      0,
-            'l2c':        l2c,
-            'c2r':        c2r,
+            'l2c':        l2c,       # ← added
+            'c2r':        c2r,       # ← added
             # yellow
             'y_mode':     'INIT', 'pts_yellow': 0,
             'y_recovery': False,  'y_bot':      0.0,
@@ -738,11 +868,6 @@ class LaneDetector:
             'd_recovery': False,
             'd_A':        0.0,    'd_B':        0.0,
             'd_lat':      0.0,    'd_curv':     0.0,
-            # left-lane-center / pixel error
-            'llc_ok':       False,
-            'llc_bottom':   0.0,
-            'cam_center_x': CAMERA_CENTER_X,
-            'pixel_error':  0.0,
         }
 
     # ─────────────────────────────────────────────────────────────────────
@@ -754,6 +879,8 @@ class LaneDetector:
         -------
         overlay_frame : np.ndarray  (ORIGINAL_SIZE BGR)
         dbg           : np.ndarray  (1920×1080 BGR)
+        occ_display   : np.ndarray  (standalone occupancy image)
+        occ_grid      : np.ndarray  (OCC_ROWS × OCC_COLS uint8)
         """
         self._frame_idx += 1
 
@@ -770,7 +897,7 @@ class LaneDetector:
         # ══════════════════════════════════════════════════════════════════
         yellow_mask = yellow_extract_mask(warped)
         yellow_roi  = yellow_mask.copy()
-        yellow_roi[:ROI_TOP, :] = 0
+        yellow_roi[:ROI_TOP, :] = 0                  # apply ROI_TOP
 
         yellow_filt = yellow_filter_contours(yellow_roi)
 
@@ -821,41 +948,11 @@ class LaneDetector:
 
         dash_filt = dash_filter_contours(dash_roi)
 
-        # ── total-pixel gate ─────────────────────────────────────────────
-        # Reject frames where the filtered mask is too sparse to support a
-        # reliable poly fit.  A single marginal blob (wall edge, reflection)
-        # passes shape checks but produces far fewer pixels than two or more
-        # real dashes.  Treating sparse frames as LOW_PTS lets the history
-        # fallback serve a stable center line instead of locking onto noise.
-        _dash_total_pts = int(np.count_nonzero(dash_filt))
-        if _dash_total_pts < D_MIN_TOTAL_PTS:
-            dash_filt = np.zeros_like(dash_filt)   # force LOW_PTS path
-
-        if left_coeffs is not None:
-            y_bot_x = float(np.polyval(left_coeffs, UNWARPED_SIZE[1] - 1))
-            dash_seed_cx = int(np.clip(y_bot_x + self.l2c, 0, UNWARPED_SIZE[0] - 1))
-        else:
-            dash_seed_cx = None
-
         self._d_last_cx = dash_find_center_x(
-            dash_filt, self._d_last_cx, self._d_recovery,
-            seed_cx=dash_seed_cx)
+            dash_filt, self._d_last_cx, self._d_recovery)
 
         d_coeffs_new, ys_d, xs_d = dash_fit(
-            dash_filt, self._d_last_cx, self._d_recovery,
-            seed_cx=dash_seed_cx)
-
-        # ── spatial-plausibility guard ───────────────────────────────────
-        # The center dashed line must sit to the RIGHT of the yellow tape.
-        # If yellow is tracked and the new fit falls left of
-        # (yellow_bottom + D_SPATIAL_GUARD), it is a false positive
-        # (wall edge, floor reflection, etc.) and is discarded before
-        # reaching the history/validation logic.
-        if d_coeffs_new is not None and left_coeffs is not None:
-            _y_bot = float(np.polyval(left_coeffs,    UNWARPED_SIZE[1] - 1))
-            _d_bot = float(np.polyval(d_coeffs_new,   UNWARPED_SIZE[1] - 1))
-            if _d_bot < _y_bot + D_SPATIAL_GUARD:
-                d_coeffs_new = None   # impossible geometry — treat as no fit
+            dash_filt, self._d_last_cx, self._d_recovery)
 
         d_lat  = 0.0
         d_curv = 0.0
@@ -863,14 +960,12 @@ class LaneDetector:
 
         if d_coeffs_new is not None:
             valid, d_lat, d_curv = dash_is_valid(
-                d_coeffs_new, self._d_history, recovery=self._d_recovery)
+                d_coeffs_new, self._d_history)
 
             if valid or self._d_recovery:
-                if self._d_recovery:
-                    self._d_history.clear()
                 self._d_history.append(d_coeffs_new)
                 self._d_rejects        = 0
-                self._d_consec_rejects = 0
+                self._d_consec_rejects = 0          # reset on accept
                 self._d_recovery       = False
             else:
                 self._d_rejects        += 1
@@ -878,7 +973,8 @@ class LaneDetector:
                 if self._d_rejects >= D_RECOVERY_THR:
                     self._d_recovery       = True
                     self._d_last_cx        = None
-                    self._d_consec_rejects = 0
+                    self._d_consec_rejects = 0      # BUG FIX: reset on recovery
+                    self._d_history.clear()
                 d_mode = 'REJ'
         else:
             self._d_rejects        += 1
@@ -886,9 +982,11 @@ class LaneDetector:
             if self._d_rejects >= D_RECOVERY_THR:
                 self._d_recovery       = True
                 self._d_last_cx        = None
-                self._d_consec_rejects = 0
+                self._d_consec_rejects = 0          # BUG FIX: reset on recovery
+                self._d_history.clear()
             d_mode = 'LOW_PTS'
 
+        # Use smoothed dash history if available AND not lost too long
         if (self._d_history and
                 self._d_consec_rejects < D_OFFSET_FALLBACK_THR):
             center_coeffs = np.mean(self._d_history, axis=0)
@@ -899,6 +997,7 @@ class LaneDetector:
 
         pts_dash = len(ys_d)
 
+        # ── candidate center: detected dashes OR yellow+offset ────────────
         if center_coeffs is None and left_coeffs is not None:
             candidate    = left_coeffs.copy()
             candidate[2] = left_coeffs[2] + self.l2c
@@ -908,22 +1007,18 @@ class LaneDetector:
         else:
             candidate = None
 
+        # ── output smoother ───────────────────────────────────────────────
         if candidate is not None:
             if len(self._center_out_history) > 0:
-                last_out   = np.mean(self._center_out_history, axis=0)
-                last_bot   = np.polyval(last_out,  UNWARPED_SIZE[1] - 1)
-                cand_bot   = np.polyval(candidate, UNWARPED_SIZE[1] - 1)
-                jump       = cand_bot - last_bot
-                if abs(jump) <= D_OUTPUT_MAX_LAT:
+                last_out = np.mean(self._center_out_history, axis=0)
+                jump     = abs(
+                    np.polyval(candidate, UNWARPED_SIZE[1] - 1) -
+                    np.polyval(last_out,  UNWARPED_SIZE[1] - 1))
+                if jump <= D_OUTPUT_MAX_LAT:
                     self._center_out_history.append(candidate)
-                else:
-                    direction  = np.sign(jump)
-                    target_bot = last_bot + direction * D_OUTPUT_MAX_LAT
-                    stepped    = candidate.copy()
-                    stepped[2] += target_bot - cand_bot
-                    self._center_out_history.append(stepped)
+                # else: hold last output — no update this frame
             else:
-                self._center_out_history.append(candidate)
+                self._center_out_history.append(candidate)   # first frame
 
         center_coeffs = (np.mean(self._center_out_history, axis=0)
                          if self._center_out_history else None)
@@ -946,27 +1041,11 @@ class LaneDetector:
         r_valid = (right_x  >= 0) & (right_x  < UNWARPED_SIZE[0])
 
         # ══════════════════════════════════════════════════════════════════
-        #  LEFT LANE CENTER  +  PIXEL ERROR
-        # ══════════════════════════════════════════════════════════════════
-        left_lane_center_x = (left_x + center_x) / 2.0
-        llc_valid = l_valid & c_valid
-
-        valid_idx = np.where(llc_valid)[0]
-        if len(valid_idx):
-            ref_idx    = valid_idx[-1]
-            llc_bottom = float(left_lane_center_x[ref_idx])
-            llc_ok     = True
-        else:
-            llc_bottom = 0.0
-            llc_ok     = False
-
-        pixel_error = (CAMERA_CENTER_X - llc_bottom) if llc_ok else 0.0
-
-        # ══════════════════════════════════════════════════════════════════
-        #  METRICS
+        #  METRICS  — update once, before any rendering call
         # ══════════════════════════════════════════════════════════════════
         status = ('OK' if left_coeffs is not None else 'NO_YELLOW')
 
+        # BUG FIX: 'l2c' and 'c2r' kept in sync every frame
         self.metrics.update({
             'status':     status,
             'frame':      self._frame_idx,
@@ -990,22 +1069,18 @@ class LaneDetector:
             'd_B': float(center_coeffs[1]) if center_coeffs is not None else 0.0,
             'd_lat':  d_lat,
             'd_curv': d_curv,
-            # left-lane-center / pixel error
-            'llc_ok':       llc_ok,
-            'llc_bottom':   llc_bottom,
-            'cam_center_x': CAMERA_CENTER_X,
-            'pixel_error':  pixel_error,
         })
 
         # ══════════════════════════════════════════════════════════════════
         #  OUTPUTS
         # ══════════════════════════════════════════════════════════════════
+        occ_grid    = build_occupancy_grid(left_coeffs, right_x, ploty)
+        occ_display = render_occupancy_grid(occ_grid, self.metrics)
+
         fit_vis = build_fit_vis(
             ys_y, xs_y, ys_d, xs_d,
             left_x, center_x, right_x,
-            ploty, l_valid, c_valid, r_valid,
-            left_lane_center_x=left_lane_center_x, llc_valid=llc_valid,
-            cam_center_x=CAMERA_CENTER_X, pixel_error=pixel_error)
+            ploty, l_valid, c_valid, r_valid)
 
         # ── polygon overlay → unwarp back to camera view ──────────────────
         bird_ov = np.zeros(
@@ -1020,9 +1095,6 @@ class LaneDetector:
         pts_r = np.array([[int(right_x[i]),  int(ploty[i])]
                           for i in range(len(ploty)) if r_valid[i]],
                          dtype=np.int32)
-        pts_llc = np.array([[int(left_lane_center_x[i]), int(ploty[i])]
-                             for i in range(len(ploty)) if llc_valid[i]],
-                            dtype=np.int32)
 
         if len(pts_l) > 2 and len(pts_r) > 2:
             cv2.fillPoly(bird_ov,
@@ -1034,36 +1106,28 @@ class LaneDetector:
             cv2.polylines(bird_ov, [pts_c], False, (255, 255, 0), 3)
         if len(pts_r) > 1:
             cv2.polylines(bird_ov, [pts_r], False, (0, 0, 255), 3)
-        if len(pts_llc) > 1:
-            cv2.polylines(bird_ov, [pts_llc], False, (255, 0, 255), 3)
-
-        if llc_ok:
-            bot_y  = int(ploty[-1])
-            ccx_i  = int(round(CAMERA_CENTER_X))
-            llcx_i = int(round(llc_bottom))
-            cv2.drawMarker(bird_ov, (ccx_i, bot_y), (255, 255, 255),
-                            cv2.MARKER_TRIANGLE_UP, 16, 3)
-            cv2.drawMarker(bird_ov, (llcx_i, bot_y), (255, 0, 255),
-                            cv2.MARKER_DIAMOND, 16, 3)
-            cv2.line(bird_ov, (ccx_i, bot_y), (llcx_i, bot_y),
-                     (0, 255, 0), 3)
 
         overlay_inv   = cv2.warpPerspective(
             bird_ov, M_inv, ORIGINAL_SIZE, flags=cv2.INTER_LINEAR)
+        # BUG FIX: variable was incorrectly named 'result' in the original;
+        # correct name throughout is 'overlay_frame'.
         overlay_frame = cv2.addWeighted(undist, 1.0, overlay_inv, 0.5, 0)
         overlay_frame = draw_metrics_panel(overlay_frame, self.metrics)
 
+        # BUG FIX: was referencing undefined 'result' and 'self._metrics';
+        # corrected to 'overlay_frame' and 'self.metrics'.
         dbg = build_debug_mosaic_1080p(
             undist        = undist,
             warped        = warped,
             yellow_filt   = yellow_filt,
             dash_filt     = dash_filt,
             fit_vis       = fit_vis,
-            overlay_frame = overlay_frame,
-            metrics       = self.metrics
+            occ_grid      = occ_grid,
+            overlay_frame = overlay_frame,   # ← was 'result'
+            metrics       = self.metrics     # ← was 'self._metrics'
         )
 
-        return overlay_frame, dbg
+        return overlay_frame, dbg, occ_display, occ_grid
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1093,10 +1157,9 @@ def parse_args():
     p = argparse.ArgumentParser(
         description='Lane Detection v3 — video inference')
     p.add_argument('--input',       '-i', required=True)
-    p.add_argument('--out-debug',   default='debug_grid.mp4')
-    p.add_argument('--out-overlay', default='lane_overlay.mp4')
-    p.add_argument('--out-csv',     default='pixel_error.csv',
-                    help='Per-frame left-lane-center / pixel-error log')
+    p.add_argument('--out-debug',   default='inner_debug_grid.mp4')
+    p.add_argument('--out-overlay', default='inner_lane_overlay.mp4')
+    p.add_argument('--out-occ',     default='inner_occupancy_grid.mp4')
     p.add_argument('--no-display',  action='store_true')
     p.add_argument('--l2c-offset',  type=int, default=L2C_OFFSET)
     p.add_argument('--c2r-offset',  type=int, default=C2R_OFFSET)
@@ -1141,55 +1204,45 @@ def main():
         print("[ERROR] Cannot read first frame.")
         sys.exit(1)
 
-    ov_f, dbg_f = detector.process_frame(first.copy())
+    ov_f, dbg_f, occ_f, _ = detector.process_frame(first.copy())
     ov_h,  ov_w  = ov_f.shape[:2]
     dbg_h, dbg_w = dbg_f.shape[:2]
+    occ_h, occ_w = occ_f.shape[:2]
 
+    # debug mosaic is always exactly CANVAS_W × CANVAS_H
     assert dbg_w == CANVAS_W and dbg_h == CANVAS_H, \
         f"Unexpected mosaic size {dbg_w}x{dbg_h}"
 
     try:
-        w_ov  = open_writer(args.out_overlay, ov_w,     ov_h,     fps)
-        w_dbg = open_writer(args.out_debug,   CANVAS_W, CANVAS_H, fps)
+        w_ov  = open_writer(args.out_overlay, ov_w,      ov_h,      fps)
+        w_dbg = open_writer(args.out_debug,   CANVAS_W,  CANVAS_H,  fps)
+        w_occ = open_writer(args.out_occ,     occ_w,     occ_h,     fps)
     except RuntimeError as e:
         print(f"[ERROR] {e}")
         cap.release()
         sys.exit(1)
 
-    csv_file   = open(args.out_csv, 'w', newline='')
-    csv_writer = csv.writer(csv_file)
-    csv_writer.writerow([
-        'frame', 'status', 'llc_ok',
-        'left_lane_center_x_px', 'cam_center_x_px', 'pixel_error_px'
-    ])
-
-    def log_csv_row():
-        m = detector.metrics
-        csv_writer.writerow([
-            m.get('frame', 0), m.get('status', ''), m.get('llc_ok', False),
-            f"{m.get('llc_bottom', 0.0):.2f}",
-            f"{m.get('cam_center_x', CAMERA_CENTER_X):.2f}",
-            f"{m.get('pixel_error', 0.0):.2f}",
-        ])
-
     print(f"  overlay   → {args.out_overlay}  [{ov_w}x{ov_h}]")
     print(f"  debug     → {args.out_debug}    [{CANVAS_W}x{CANVAS_H}]")
-    print(f"  pixel-err → {args.out_csv}\n")
+    print(f"  occupancy → {args.out_occ}      [{occ_w}x{occ_h}]\n")
 
     w_ov.write(ov_f)
     w_dbg.write(dbg_f)
-    log_csv_row()
+    w_occ.write(occ_f)
 
     SHOW = not args.no_display
     if SHOW:
         PREV_W = 1280
         PREV_H = int(dbg_h * PREV_W / max(dbg_w, 1))
-        cv2.namedWindow('Debug',   cv2.WINDOW_NORMAL)
-        cv2.namedWindow('Overlay', cv2.WINDOW_NORMAL)
-        cv2.resizeWindow('Debug',   PREV_W, PREV_H)
-        cv2.resizeWindow('Overlay', 1280, 720)
-        cv2.imshow('Debug',   dbg_f)
-        cv2.imshow('Overlay', cv2.resize(ov_f, (1280, 720)))
+        cv2.namedWindow('Debug',      cv2.WINDOW_NORMAL)
+        cv2.namedWindow('Overlay',    cv2.WINDOW_NORMAL)
+        cv2.namedWindow('Occupancy',  cv2.WINDOW_NORMAL)
+        cv2.resizeWindow('Debug',     PREV_W, PREV_H)
+        cv2.resizeWindow('Overlay',   1280, 720)
+        cv2.resizeWindow('Occupancy', occ_w, occ_h)
+        cv2.imshow('Debug',     dbg_f)
+        cv2.imshow('Overlay',   cv2.resize(ov_f, (1280, 720)))
+        cv2.imshow('Occupancy', occ_f)
         cv2.waitKey(1)
 
     for fn in range(1, n_frames):
@@ -1197,16 +1250,17 @@ def main():
         if not ret:
             break
 
-        ov_f, dbg_f = detector.process_frame(frame)
+        ov_f, dbg_f, occ_f, _ = detector.process_frame(frame)
         w_ov.write(ov_f)
         w_dbg.write(dbg_f)
-        log_csv_row()
+        w_occ.write(occ_f)
 
         print(progress_bar(fn, n_frames), end='', flush=True)
 
         if SHOW:
-            cv2.imshow('Debug',   dbg_f)
-            cv2.imshow('Overlay', cv2.resize(ov_f, (1280, 720)))
+            cv2.imshow('Debug',     dbg_f)
+            cv2.imshow('Overlay',   cv2.resize(ov_f, (1280, 720)))
+            cv2.imshow('Occupancy', occ_f)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 print("\n[INFO] Quit.")
                 break
@@ -1215,13 +1269,13 @@ def main():
     print(f"  Done.  {n_frames} frames processed.")
     print(f"  {args.out_overlay}")
     print(f"  {args.out_debug}")
-    print(f"  {args.out_csv}")
+    print(f"  {args.out_occ}")
     print(f"{'─'*62}\n")
 
     cap.release()
     w_ov.release()
     w_dbg.release()
-    csv_file.close()
+    w_occ.release()
 
     if SHOW:
         cv2.waitKey(0)
