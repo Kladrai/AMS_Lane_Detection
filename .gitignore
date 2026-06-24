@@ -1,0 +1,38 @@
+# ==========================================
+# 1. Ignore Heavy Test Media & Local Data
+# ==========================================
+# Ignore all actual image and video files within the data subdirectories
+data/camera_cal/
+data/calibration_output/
+data/test_images/
+data/test_videos/
+data/output_videos/
+
+# Keep the data structure intact but ignore specific media files inside the root data directory
+data/*.mp4
+data/*.webm
+data/*.avi
+data/*.jpeg
+data/*.png
+
+# ==========================================
+# 2. Python Environment & System Artifacts
+# ==========================================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# OS specific files
+.DS_Store
+Thumbs.db
+
+config/oak_d_s2_explicit_calibration.yaml
