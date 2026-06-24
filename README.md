@@ -23,10 +23,12 @@ AMS_Lane_Detection/
 │   ├── lanev3_vid_inference.py  # Video v3 inference (Yellow v2, Dash v1 logic)
 │   ├── lanev3_vidout.py         # Video v3 inference with file output
 │   ├── lanev4_vidout.py         # Video v4 inference (Drivable-Space Segmentation)
+│   ├── lanev5_vidout.py         # Video v5 inference (Center error calculation, CSV Logging)
 │   └── nodes/                  # Modular CV nodes for the pipeline
 │       ├── sumit_laneCV_v1.py
 │       ├── sumit_laneCV_v3.py
-│       └── sumit_laneCV_v4.py
+│       ├── sumit_laneCV_v4.py
+│       └── sumit_laneCV_v5.py
 ├── tools/                      # Utilities for recording, tuning, and transform calculations
 │   ├── BEV_on_video.py         # Applies BEV transform to a video
 │   ├── find_perspective_transform.py # Computes perspective matrices from static points
@@ -58,6 +60,13 @@ The `src/` directory contains the evolution of the lane detection pipeline, movi
   * Finds the largest connected "free" space touching the bottom-center.
   * Estimates heading directly from the row-wise centroid of the drivable mask, rather than relying on center dashes. Dash detection is retained as a secondary cross-check.
 * **Robustness:** Handles forks, T-junctions, and variable-width roads where polynomial corridor fits fail.
+
+### V5 Pipeline (`lanev5_vidout.py`)
+* **Strategy:** **Standalone Video Inference with Cached Remap LUT.** Retains the bird's-eye view (BEV) polynomial fitting framework while optimizing front-end performance.
+  * Undistorts incoming raw frames using a cached rectification lookup table via `cv2.remap` to minimize per-frame computation.
+  * Processes yellow tape (left edge) and center dashes independently using localized search windows and spatial guards.
+  * Fits 2nd-degree polynomials in the unwarped coordinate space to track precise lane curves.
+  * Re-projects coordinates back to the native camera plane while saving continuous cross-track pixel error records directly to a `.csv` file.
 
 ---
 
@@ -121,4 +130,5 @@ pip install -r requirements.txt
 
 2. The camera, at the time of making this repository, is mounted in 180° rotation. That's why you'll observe almost all pipeline in code performing a 180° rotation to complement the hardware constraint (no place for camera cord). If any changes, just update the pipeline code and recalibrate the BEV polyon coords.
 
+3. v1, v3, v4 nodes create their own OAKD pipeline. v5 instead subscribes to img/raw_rgb published by inference_node in object detection package. 
 
